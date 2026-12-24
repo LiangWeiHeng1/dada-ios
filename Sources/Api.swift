@@ -2,11 +2,13 @@ import Foundation
 import CommonCrypto
 
 // 与 APK 完全一致的加密 / 请求层
+// 重要：手机网络对 .xyz 域名有 DNS 污染（会解析到 14.31.160.177 / 14.146.10.109 这类死 IP）
+// 所以这里把真实 IP 放在第一位，域名只做兜底
 struct Api {
     static let keyStr = "666cZgxFh9OQpbeL"
     static let ivStr  = "0851649102654985"
     static let device = "mHRczF6Lf6cFiWXQ8v9eYMj5W+oYanCVWvVxRfFwvoQ="
-    static let hosts  = ["20261003app595.8848api.xyz", "8.217.154.97"]
+    static let hosts  = ["8.217.154.97", "20261003app595.8848api.xyz"]
     static let port    = 34672
     static let version = "5.9.5"
 
@@ -74,9 +76,9 @@ struct Api {
         return h
     }
 
-    /// 依次尝试两个主机，回调在主线程
+    /// 依次尝试主机；只有拿到"像服务器"的应答（含 errorCode / success）才接受
     static func request(path: String, body: [String: Any], token: String?,
-                        done: @escaping ([String: Any]?) -> Void) {
+                        done: @escaping ([String: Any]?, String) -> Void) {
         let param = encParam(body)
         let payload = "param=" + (param.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? param)
         let data = payload.data(using: .utf8)
@@ -84,9 +86,9 @@ struct Api {
     }
 
     private static func tryHost(index: Int, path: String, data: Data?, token: String?,
-                                done: @escaping ([String: Any]?) -> Void) {
+                                done: @escaping ([String: Any]?, String) -> Void) {
         guard index < hosts.count else {
-            DispatchQueue.main.async { done(nil) }
+            DispatchQueue.main.async { done(nil, "所有线路都失败了（网络或 DNS 问题）") }
             return
         }
         var comps = URLComponents()
@@ -105,16 +107,25 @@ struct Api {
         req.httpBody = data
 
         URLSession.shared.dataTask(with: req) { d, _, _ in
-            if let d = d, let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-                DispatchQueue.main.async { done(obj) }
+            if let d = d, let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               obj["errorCode"] != nil || obj["success"] != nil {
+                DispatchQueue.main.async { done(obj, hosts[index]) }
             } else {
+                // 这条线路返回的不是服务器应答（被劫持 / 空响应）→ 换下一条
                 tryHost(index: index + 1, path: path, data: data, token: token, done: done)
             }
         }.resume()
     }
 
-    /// 发码：8011 = 已下发短信
-    static func sendCode(phone: String, pwd: String, done: @escaping ([String: Any]?) -> Void) {
+    static func qs() -> String {
+        var comps = URLComponents()
+        comps.queryItems = [URLQueryItem(name: "osType", value: "2"),
+                            URLQueryItem(name: "version", value: version)]
+        return comps.query ?? ""
+    }
+
+    /// 发码：8011 = 需要校验（短信会下发）
+    static func sendCode(phone: String, pwd: String, done: @escaping ([String: Any]?, String) -> Void) {
         let body: [String: Any] = [
             "phone": phone,
             "password": md5(pwd),
@@ -128,16 +139,11 @@ struct Api {
             "smsCode": "",
             "imgCode": "0000",
         ]
-        var comps = URLComponents()
-        comps.path = "/user/captcha/loginV591"
-        comps.queryItems = [URLQueryItem(name: "osType", value: "2"),
-                            URLQueryItem(name: "version", value: version)]
-        let q = comps.query ?? ""
-        request(path: "/user/captcha/loginV591" + q, body: body, token: nil, done: done)
+        request(path: "/user/captcha/loginV591" + qs(), body: body, token: nil, done: done)
     }
 
     /// 校验短信码换 token
-    static func verify(phone: String, pwd: String, code: String, done: @escaping ([String: Any]?) -> Void) {
+    static func verify(phone: String, pwd: String, code: String, done: @escaping ([String: Any]?, String) -> Void) {
         let body: [String: Any] = [
             "phone": phone,
             "password": md5(pwd),
@@ -150,11 +156,31 @@ struct Api {
             "brand": "HUAWEI",
             "osVersion": "10",
         ]
-        var comps = URLComponents()
-        comps.path = "/user/loginTwiceV591"
-        comps.queryItems = [URLQueryItem(name: "osType", value: "2"),
-                            URLQueryItem(name: "version", value: version)]
-        let q = comps.query ?? ""
-        request(path: "/user/loginTwiceV591" + q, body: body, token: nil, done: done)
+        request(path: "/user/loginTwiceV591" + qs(), body: body, token: nil, done: done)
+    }
+
+    /// 拉用户信息（https，验证 token 是否有效）
+    static func getMyInfo(token: String, done: @escaping ([String: Any]?) -> Void) {
+        let uid = token.split(separator: "_").first.map(String.init) ?? ""
+        let param = encParam(["userId": uid, "apiUserId": uid])
+        guard let url = URL(string: "https://a240.luckyyun.com/user/getMyInfoV300") else {
+            done(nil); return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue(token, forHTTPHeaderField: "api-token")
+        req.setValue("2", forHTTPHeaderField: "osType")
+        req.setValue(device, forHTTPHeaderField: "uuid")
+        req.httpBody = ("param=" + (param.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? param)).data(using: .utf8)
+        URLSession.shared.dataTask(with: req) { d, _, _ in
+            if let d = d, let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["success"] as? Bool) == true {
+                DispatchQueue.main.async { done(obj["data"] as? [String: Any]) }
+            } else {
+                DispatchQueue.main.async { done(nil) }
+            }
+        }.resume()
     }
 }
