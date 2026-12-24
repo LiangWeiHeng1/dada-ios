@@ -3,6 +3,7 @@ import WebKit
 
 let HOME_URL = "https://dada-web.740550267.workers.dev/"
 
+@main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     func application(_ application: UIApplication,
